@@ -1,0 +1,23 @@
+# Secret keys & environment variables
+.env
+
+# Database & Telegram session files
+*.db
+*.sqlite3
+*.session
+*.session-journal
+
+# Python cache files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environment
+venv/
+env/
+.venv/
+
+# OS / Editor files
+.DS_Store
+.vscode/
+.idea/
