@@ -1,4 +1,5 @@
 import os
+import signal
 import random
 import asyncio
 import sqlite3
@@ -28,6 +29,25 @@ API_HASH = os.getenv("API_HASH")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME")
 BANNER_URL = os.getenv("BANNER_URL")
+
+# ================= WEBSHARE PROXY FROM .ENV =================
+PROXY_HOST = os.getenv("PROXY_HOST", "").strip()
+PROXY_PORT = os.getenv("PROXY_PORT", "").strip()
+PROXY_USER = os.getenv("PROXY_USER", "").strip()
+PROXY_PASS = os.getenv("PROXY_PASS", "").strip()
+
+if PROXY_HOST and PROXY_PORT:
+    PROXY_CONFIG = {
+        "proxy_type": "http",
+        "addr": PROXY_HOST,
+        "port": int(PROXY_PORT),
+        "rdns": True,
+    }
+    if PROXY_USER and PROXY_PASS:
+        PROXY_CONFIG["username"] = PROXY_USER
+        PROXY_CONFIG["password"] = PROXY_PASS
+else:
+    PROXY_CONFIG = None
 
 MAX_ACCOUNTS = 10
 MIN_INTERVAL_MIN = 10   # FloodWait se bachne ke liye min 10 min
@@ -72,6 +92,7 @@ except sqlite3.OperationalError:
 
 running_tasks = {}
 user_states = {}
+active_clients = set()
 
 
 # ================= SAFE NETWORK HELPERS =================
@@ -92,6 +113,17 @@ async def safe_edit_caption(query, caption, reply_markup):
         )
     except Exception:
         pass
+
+
+async def safe_disconnect(client):
+    if not client:
+        return
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=5.0)
+    except Exception:
+        pass
+    finally:
+        active_clients.discard(client)
 
 
 async def global_error_handler(
@@ -324,9 +356,11 @@ def get_accounts_keyboard(user_id: int):
     buttons = []
 
     if len(accounts) < MAX_ACCOUNTS:
-        btn_text = f"➕ Add Account ({len(accounts)}/{MAX_ACCOUNTS})"
         buttons.append([
-            InlineKeyboardButton(btn_text, callback_data="add_account")
+            InlineKeyboardButton(
+                f"➕ Add Account ({len(accounts)}/{MAX_ACCOUNTS})",
+                callback_data="add_account",
+            )
         ])
 
     for acc_id, phone, _ in accounts:
@@ -398,9 +432,16 @@ async def send_from_single_account(
     sent_count = 0
     failed_count = 0
 
-    client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    client = TelegramClient(
+        StringSession(session_str),
+        API_ID,
+        API_HASH,
+        proxy=PROXY_CONFIG,
+        receive_updates=False,
+    )
+    active_clients.add(client)
     try:
-        await client.connect()
+        await asyncio.wait_for(client.connect(), timeout=20.0)
         if not await client.is_user_authorized():
             return (0, 0, 0)
 
@@ -422,10 +463,12 @@ async def send_from_single_account(
                         failed_count += 1
                 except Exception:
                     failed_count += 1
+    except asyncio.CancelledError:
+        raise
     except Exception:
         pass
     finally:
-        await client.disconnect()
+        await safe_disconnect(client)
 
     return (total_groups, sent_count, failed_count)
 
@@ -546,10 +589,12 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if uid in user_states:
-        if "client" in user_states[uid]:
-            await user_states[uid]["client"].disconnect()
+        client = user_states[uid].get("client")
+        await safe_disconnect(client)
         del user_states[uid]
         await update.message.reply_text("❌ Current action cancel kar diya gaya.")
+    else:
+        await update.message.reply_text("Abhi koi active process nahi chal raha hai.")
 
 
 async def activate_sub_for_user(target_id: int, days: int, bot):
@@ -631,7 +676,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "💎 <b>PREMIUM SUBSCRIPTION PLANS</b>\n\n"
             "✨ <b>Features Included:</b>\n"
             f"• Up to <b>{MAX_ACCOUNTS} Telegram Accounts</b> Login\n"
-            "• Unlimited Auto-Ads in All Groups\n"
+            "• Direct Phone Number & OTP Login\n"
             "• Anti-Flood Smart Delay & Live Reports\n\n"
             "💰 <b>Pricing Plans:</b>\n"
             "• <b>1 Day</b> — ₹5\n"
@@ -729,7 +774,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         accounts = get_user_accounts(user_id)
         caption = (
             f"📱 <b>Manage Accounts ({len(accounts)}/{MAX_ACCOUNTS})</b>\n\n"
-            f"1 Subscription par aap max <b>{MAX_ACCOUNTS} accounts</b> add kar sakte hain:"
+            "Aap apne ek hi subscription mein <b>10 Telegram accounts</b> tak "
+            "login karke ek saath ads chala sakte hain."
         )
         await safe_edit_caption(query, caption, get_accounts_keyboard(user_id))
 
@@ -742,11 +788,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 show_alert=True,
             )
             return
+        if user_id in user_states and user_states[user_id].get("client"):
+            await safe_disconnect(user_states[user_id]["client"])
         user_states[user_id] = {"step": "phone"}
         await safe_answer(query)
         await query.message.reply_text(
             "📱 Apna Telegram Phone Number country code ke saath bhejein.\n"
-            "Example: `+919876543210`",
+            "Example: `+919876543210`\n\n"
+            "_(Cancel karne ke liye /cancel bhejein)_",
             parse_mode="Markdown",
         )
 
@@ -761,7 +810,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         accounts = get_user_accounts(user_id)
         caption = (
             f"📱 <b>Manage Accounts ({len(accounts)}/{MAX_ACCOUNTS})</b>\n\n"
-            f"1 Subscription par aap max <b>{MAX_ACCOUNTS} accounts</b> add kar sakte hain:"
+            "Aap apne ek hi subscription mein <b>10 Telegram accounts</b> tak "
+            "login karke ek saath ads chala sakte hain."
         )
         await safe_edit_caption(query, caption, get_accounts_keyboard(user_id))
 
@@ -945,30 +995,46 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        client = TelegramClient(StringSession(), API_ID, API_HASH)
-        await client.connect()
+        client = TelegramClient(
+            StringSession(),
+            API_ID,
+            API_HASH,
+            proxy=PROXY_CONFIG,
+            device_model="Samsung Galaxy S23",
+            system_version="Android 14",
+            app_version="11.4.2",
+            lang_code="en",
+            system_lang_code="en-US",
+            receive_updates=False,
+        )
+        active_clients.add(client)
         try:
-            await client.send_code_request(text)
+            await asyncio.wait_for(client.connect(), timeout=20.0)
+            sent = await asyncio.wait_for(
+                client.send_code_request(text), timeout=20.0
+            )
+            delivery_type = type(sent.type).__name__
             state["client"] = client
             state["phone"] = text
             state["step"] = "otp"
             await update.message.reply_text(
-                "📩 Telegram par OTP aaya hoga. Use space ke saath bhejein.\n"
+                f"📩 OTP bhej diya gaya hai! (Mode: `{delivery_type}`)\n"
+                "Apne Telegram App ki official chat check karein aur code **space ke saath** bhejein.\n"
                 "Example: `1 2 3 4 5`",
                 parse_mode="Markdown",
             )
         except Exception as e:
-            await client.disconnect()
+            await safe_disconnect(client)
             del user_states[user_id]
             await update.message.reply_text(f"❌ Error: {e}")
 
     elif state["step"] == "otp":
-        otp = text.replace(" ", "")
+        otp = text.replace(" ", "").replace("-", "")
         client = state["client"]
         try:
             await client.sign_in(state["phone"], otp)
             session_str = client.session.save()
-            await client.disconnect()
+            await safe_disconnect(client)
             cursor.execute(
                 "INSERT INTO user_accounts (user_id, phone, session_str) "
                 "VALUES (?, ?, ?)",
@@ -988,7 +1054,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "🔐 Aapke account par 2FA Password laga hai. Apna password bhejein:"
             )
         except Exception as e:
-            await client.disconnect()
+            await safe_disconnect(client)
             del user_states[user_id]
             await update.message.reply_text(f"❌ Login failed: {e}")
 
@@ -996,25 +1062,31 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         client = state["client"]
         try:
             await client.sign_in(password=text)
+            me = await client.get_me()
+            label = (
+                f"+{me.phone}"
+                if me and me.phone
+                else state.get("phone", "TG_Account")
+            )
             session_str = client.session.save()
-            await client.disconnect()
             cursor.execute(
                 "INSERT INTO user_accounts (user_id, phone, session_str) "
                 "VALUES (?, ?, ?)",
-                (user_id, state["phone"], session_str),
+                (user_id, label, session_str),
             )
             conn.commit()
             del user_states[user_id]
             total_now = len(get_user_accounts(user_id))
             await update.message.reply_text(
-                f"✅ 2FA Verified! Account `{state['phone']}` add ho gaya "
+                f"✅ 2FA Verified! Account <code>{label}</code> add ho gaya "
                 f"({total_now}/{MAX_ACCOUNTS}). /start dabayein.",
-                parse_mode="Markdown",
+                parse_mode="HTML",
             )
         except Exception as e:
-            await client.disconnect()
             del user_states[user_id]
             await update.message.reply_text(f"❌ Wrong Password: {e}")
+        finally:
+            await safe_disconnect(client)
 
     elif state["step"] == "set_ad":
         cursor.execute(
@@ -1079,7 +1151,30 @@ async def post_init(application: Application):
     conn.commit()
 
 
-def main():
+async def post_shutdown(application: Application):
+    tasks_to_wait = list(running_tasks.values())
+    for task in tasks_to_wait:
+        task.cancel()
+
+    if tasks_to_wait:
+        await asyncio.gather(*tasks_to_wait, return_exceptions=True)
+    running_tasks.clear()
+
+    for state in list(user_states.values()):
+        client = state.get("client")
+        if client:
+            active_clients.add(client)
+    user_states.clear()
+
+    if active_clients:
+        await asyncio.gather(
+            *(safe_disconnect(c) for c in list(active_clients)),
+            return_exceptions=True,
+        )
+    active_clients.clear()
+
+
+async def run_bot():
     req = HTTPXRequest(
         connect_timeout=30.0,
         read_timeout=30.0,
@@ -1099,6 +1194,7 @@ def main():
         .request(req)
         .get_updates_request(updates_req)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
 
@@ -1110,8 +1206,61 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(global_error_handler)
 
-    print("AdsBot (Full Updated + Anti-Timeout) chal raha hai...")
-    app.run_polling(bootstrap_retries=-1)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling(
+        bootstrap_retries=-1, drop_pending_updates=True
+    )
+
+    print("AdsBot (Webshare Proxy + Direct OTP) chal raha hai...")
+
+    try:
+        await stop_event.wait()
+    except asyncio.CancelledError:
+        pass
+    finally:
+        if app.updater.running:
+            await app.updater.stop()
+        if app.running:
+            await app.stop()
+        await app.shutdown()
+
+
+def main():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    main_task = loop.create_task(run_bot())
+    try:
+        loop.run_until_complete(main_task)
+    except KeyboardInterrupt:
+        main_task.cancel()
+        try:
+            loop.run_until_complete(main_task)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            pass
+    finally:
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(
+                asyncio.gather(*pending, return_exceptions=True)
+            )
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        loop.close()
+        print("AdsBot safely band ho gaya.")
 
 
 if __name__ == "__main__":
