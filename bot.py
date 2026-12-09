@@ -30,7 +30,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID"))
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME")
 BANNER_URL = os.getenv("BANNER_URL")
 
-# ================= WEBSHARE PROXY FROM .ENV =================
+# ================= PROXY CONFIG FROM .ENV =================
 PROXY_HOST = os.getenv("PROXY_HOST", "").strip()
 PROXY_PORT = os.getenv("PROXY_PORT", "").strip()
 PROXY_USER = os.getenv("PROXY_USER", "").strip()
@@ -220,6 +220,12 @@ def get_non_sub_keyboard(user_id: int):
         ],
         [
             InlineKeyboardButton(
+                "🔑 Generate Session String",
+                callback_data="gen_session_btn",
+            )
+        ],
+        [
+            InlineKeyboardButton(
                 "💬 Direct Contact Admin",
                 url=f"https://t.me/{ADMIN_USERNAME}?text={prefill}",
             )
@@ -263,6 +269,12 @@ def get_dashboard_keyboard(user_id: int, is_running: bool):
             InlineKeyboardButton(
                 "📱 Manage Accounts (Up to 10)",
                 callback_data="manage_account",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🔑 Generate Session String",
+                callback_data="gen_session_btn",
             )
         ],
         [
@@ -358,8 +370,14 @@ def get_accounts_keyboard(user_id: int):
     if len(accounts) < MAX_ACCOUNTS:
         buttons.append([
             InlineKeyboardButton(
-                f"➕ Add Account ({len(accounts)}/{MAX_ACCOUNTS})",
+                f"➕ Add via Phone OTP ({len(accounts)}/{MAX_ACCOUNTS})",
                 callback_data="add_account",
+            )
+        ])
+        buttons.append([
+            InlineKeyboardButton(
+                "📋 Add via Session String",
+                callback_data="add_session_btn",
             )
         ])
 
@@ -575,6 +593,21 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def gen_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    register_user(user.id)
+    if user.id in user_states and user_states[user.id].get("client"):
+        await safe_disconnect(user_states[user.id]["client"])
+    user_states[user.id] = {"step": "gen_phone"}
+    await update.message.reply_text(
+        "🔑 <b>Telethon Session String Generator</b>\n\n"
+        "Apna Telegram Phone Number country code ke saath bhejein.\n"
+        "Example: <code>+919876543210</code>\n\n"
+        "<i>(Cancel karne ke liye /cancel bhejein)</i>",
+        parse_mode="HTML",
+    )
+
+
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
@@ -670,13 +703,72 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = query.from_user.id
     data = query.data
 
+    if data == "gen_session_btn":
+        if user_id in user_states and user_states[user_id].get("client"):
+            await safe_disconnect(user_states[user_id]["client"])
+        user_states[user_id] = {"step": "gen_phone"}
+        await safe_answer(query)
+        await query.message.reply_text(
+            "🔑 <b>Telethon Session String Generator</b>\n\n"
+            "Apna Telegram Phone Number country code ke saath bhejein.\n"
+            "Example: <code>+919876543210</code>\n\n"
+            "<i>(Cancel karne ke liye /cancel bhejein)</i>",
+            parse_mode="HTML",
+        )
+        return
+
+    if data == "save_gen_session":
+        sub_info = get_subscription_info(user_id)
+        if not sub_info:
+            await safe_answer(
+                query,
+                "🚫 Account host karne ke liye Active Subscription zaroori hai!",
+                show_alert=True,
+            )
+            return
+
+        state = user_states.get(user_id)
+        if not state or state.get("step") != "gen_done":
+            await safe_answer(
+                query,
+                "❌ Session expire ho gaya hai, /gen se dobara generate karein.",
+                show_alert=True,
+            )
+            return
+
+        accounts = get_user_accounts(user_id)
+        if len(accounts) >= MAX_ACCOUNTS:
+            await safe_answer(
+                query,
+                f"❌ Max {MAX_ACCOUNTS} accounts limit poori ho chuki hai!",
+                show_alert=True,
+            )
+            return
+
+        phone_label = state["phone"]
+        session_str = state["session_str"]
+        cursor.execute(
+            "INSERT INTO user_accounts (user_id, phone, session_str) VALUES (?, ?, ?)",
+            (user_id, phone_label, session_str),
+        )
+        conn.commit()
+        del user_states[user_id]
+        total_now = len(get_user_accounts(user_id))
+        await safe_answer(query, "✅ Account save ho gaya!", show_alert=True)
+        await query.message.reply_text(
+            f"✅ Account <code>{phone_label}</code> hosted accounts mein save ho gaya! "
+            f"({total_now}/{MAX_ACCOUNTS})\n/start dabakar dashboard dekhein.",
+            parse_mode="HTML",
+        )
+        return
+
     if data == "buy_premium":
         await safe_answer(query)
         plans_caption = (
             "💎 <b>PREMIUM SUBSCRIPTION PLANS</b>\n\n"
             "✨ <b>Features Included:</b>\n"
             f"• Up to <b>{MAX_ACCOUNTS} Telegram Accounts</b> Login\n"
-            "• Direct Phone Number & OTP Login\n"
+            "• Direct Phone OTP + Session String Generator\n"
             "• Anti-Flood Smart Delay & Live Reports\n\n"
             "💰 <b>Pricing Plans:</b>\n"
             "• <b>1 Day</b> — ₹5\n"
@@ -775,7 +867,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         caption = (
             f"📱 <b>Manage Accounts ({len(accounts)}/{MAX_ACCOUNTS})</b>\n\n"
             "Aap apne ek hi subscription mein <b>10 Telegram accounts</b> tak "
-            "login karke ek saath ads chala sakte hain."
+            "Phone OTP ya Session String ke zariye add karke ek saath ads chala sakte hain."
         )
         await safe_edit_caption(query, caption, get_accounts_keyboard(user_id))
 
@@ -799,6 +891,26 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
 
+    elif data == "add_session_btn":
+        accounts = get_user_accounts(user_id)
+        if len(accounts) >= MAX_ACCOUNTS:
+            await safe_answer(
+                query,
+                f"❌ Max {MAX_ACCOUNTS} accounts limit poori ho chuki hai!",
+                show_alert=True,
+            )
+            return
+        if user_id in user_states and user_states[user_id].get("client"):
+            await safe_disconnect(user_states[user_id]["client"])
+        user_states[user_id] = {"step": "paste_session"}
+        await safe_answer(query)
+        await query.message.reply_text(
+            "📋 Apna <b>Telethon StringSession</b> paste karke bhejein:\n\n"
+            "<i>(Security ke liye aapka message verify hote hi delete kar diya jayega. "
+            "Cancel karne ke liye /cancel bhejein)</i>",
+            parse_mode="HTML",
+        )
+
     elif data.startswith("del_acc_"):
         acc_id = int(data.split("_")[2])
         cursor.execute(
@@ -811,7 +923,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         caption = (
             f"📱 <b>Manage Accounts ({len(accounts)}/{MAX_ACCOUNTS})</b>\n\n"
             "Aap apne ek hi subscription mein <b>10 Telegram accounts</b> tak "
-            "login karke ek saath ads chala sakte hain."
+            "Phone OTP ya Session String ke zariye add karke ek saath ads chala sakte hain."
         )
         await safe_edit_caption(query, caption, get_accounts_keyboard(user_id))
 
@@ -917,6 +1029,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = user_states[user_id]
     text = update.message.text.strip()
 
+    # ---------- ADMIN INPUTS ----------
     if user_id == ADMIN_ID:
         if state["step"] == "admin_add_sub":
             parts = text.split()
@@ -983,11 +1096,188 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+    # ---------- SESSION STRING GENERATOR FLOW ----------
+    if state["step"] == "gen_phone":
+        client = TelegramClient(
+            StringSession(),
+            API_ID,
+            API_HASH,
+            proxy=PROXY_CONFIG,
+            device_model="Samsung Galaxy S23",
+            system_version="Android 14",
+            app_version="11.4.2",
+            lang_code="en",
+            system_lang_code="en-US",
+            receive_updates=False,
+        )
+        active_clients.add(client)
+        try:
+            await asyncio.wait_for(client.connect(), timeout=20.0)
+            sent = await asyncio.wait_for(
+                client.send_code_request(text), timeout=20.0
+            )
+            delivery_type = type(sent.type).__name__
+            state["client"] = client
+            state["phone"] = text
+            state["step"] = "gen_otp"
+            await update.message.reply_text(
+                f"📩 OTP bhej diya gaya hai! (Mode: `{delivery_type}`)\n"
+                "Apne Telegram App ki official chat check karein aur code **space ke saath** bhejein.\n"
+                "Example: `1 2 3 4 5`",
+                parse_mode="Markdown",
+            )
+        except Exception as e:
+            await safe_disconnect(client)
+            del user_states[user_id]
+            await update.message.reply_text(f"❌ Error: {e}")
+        return
+
+    elif state["step"] == "gen_otp":
+        otp = text.replace(" ", "").replace("-", "")
+        client = state["client"]
+        try:
+            await client.sign_in(state["phone"], otp)
+            me = await client.get_me()
+            phone_label = (
+                f"+{me.phone}" if me and me.phone else state["phone"]
+            )
+            session_str = client.session.save()
+            await safe_disconnect(client)
+
+            user_states[user_id] = {
+                "step": "gen_done",
+                "phone": phone_label,
+                "session_str": session_str,
+            }
+            kb = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(
+                        "💾 Save Account to AdsBot",
+                        callback_data="save_gen_session",
+                    )
+                ]
+            ])
+            await update.message.reply_text(
+                f"✅ <b>Session String Generated!</b>\n"
+                f"📱 Account: <code>{phone_label}</code>\n\n"
+                f"🔑 <b>Aapka StringSession (Tap to copy):</b>\n"
+                f"<code>{session_str}</code>\n\n"
+                "⚠️ <i>Is string ko kisi ke saath share na karein. Neeche button dabakar seedha bot mein save kar sakte hain:</i>",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+        except SessionPasswordNeededError:
+            state["step"] = "gen_2fa"
+            await update.message.reply_text(
+                "🔐 Aapke account par 2FA Password laga hai. Apna password bhejein:"
+            )
+        except Exception as e:
+            await safe_disconnect(client)
+            del user_states[user_id]
+            await update.message.reply_text(f"❌ Verification failed: {e}")
+        return
+
+    elif state["step"] == "gen_2fa":
+        client = state["client"]
+        try:
+            await client.sign_in(password=text)
+            me = await client.get_me()
+            phone_label = (
+                f"+{me.phone}"
+                if me and me.phone
+                else state.get("phone", "TG_Account")
+            )
+            session_str = client.session.save()
+            await safe_disconnect(client)
+
+            user_states[user_id] = {
+                "step": "gen_done",
+                "phone": phone_label,
+                "session_str": session_str,
+            }
+            kb = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(
+                        "💾 Save Account to AdsBot",
+                        callback_data="save_gen_session",
+                    )
+                ]
+            ])
+            await update.message.reply_text(
+                f"✅ <b>2FA Verified & Session String Generated!</b>\n"
+                f"📱 Account: <code>{phone_label}</code>\n\n"
+                f"🔑 <b>Aapka StringSession (Tap to copy):</b>\n"
+                f"<code>{session_str}</code>\n\n"
+                "⚠️ <i>Is string ko kisi ke saath share na karein. Neeche button dabakar seedha bot mein save kar sakte hain:</i>",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+        except Exception as e:
+            await safe_disconnect(client)
+            del user_states[user_id]
+            await update.message.reply_text(f"❌ Wrong Password: {e}")
+        return
+
+    # ---------- SUBSCRIBER ONLY INPUTS ----------
     if not get_subscription_info(user_id):
         del user_states[user_id]
         return
 
-    if state["step"] == "phone":
+    if state["step"] == "paste_session":
+        if len(get_user_accounts(user_id)) >= MAX_ACCOUNTS:
+            del user_states[user_id]
+            await update.message.reply_text(
+                f"❌ Aap max {MAX_ACCOUNTS} accounts hi add kar sakte hain."
+            )
+            return
+
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+
+        wait_msg = await update.message.reply_text("⏳ Session String verify ho raha hai...")
+        client = TelegramClient(
+            StringSession(text),
+            API_ID,
+            API_HASH,
+            proxy=PROXY_CONFIG,
+            receive_updates=False,
+        )
+        active_clients.add(client)
+        try:
+            await asyncio.wait_for(client.connect(), timeout=20.0)
+            if not await client.is_user_authorized():
+                await safe_disconnect(client)
+                del user_states[user_id]
+                await wait_msg.edit_text(
+                    "❌ Invalid ya Expired Session String! Dobara check karke bhejein."
+                )
+                return
+
+            me = await client.get_me()
+            label = f"+{me.phone}" if me and me.phone else f"TG_{me.id}"
+            await safe_disconnect(client)
+
+            cursor.execute(
+                "INSERT INTO user_accounts (user_id, phone, session_str) "
+                "VALUES (?, ?, ?)",
+                (user_id, label, text),
+            )
+            conn.commit()
+            del user_states[user_id]
+            total_now = len(get_user_accounts(user_id))
+            await wait_msg.edit_text(
+                f"✅ Account <code>{label}</code> add ho gaya! ({total_now}/{MAX_ACCOUNTS})\n"
+                "/start dabakar dashboard dekhein.",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            await safe_disconnect(client)
+            del user_states[user_id]
+            await wait_msg.edit_text(f"❌ Session verify error: {e}")
+
+    elif state["step"] == "phone":
         if len(get_user_accounts(user_id)) >= MAX_ACCOUNTS:
             del user_states[user_id]
             await update.message.reply_text(
@@ -1199,6 +1489,7 @@ async def run_bot():
     )
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("gen", gen_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("add", add_subscription))
     app.add_handler(CommandHandler("cancel", cancel_cmd))
@@ -1221,7 +1512,7 @@ async def run_bot():
         bootstrap_retries=-1, drop_pending_updates=True
     )
 
-    print("AdsBot (Webshare Proxy + Direct OTP) chal raha hai...")
+    print("AdsBot (Session Generator + Proxy + Multi-Account) chal raha hai...")
 
     try:
         await stop_event.wait()
